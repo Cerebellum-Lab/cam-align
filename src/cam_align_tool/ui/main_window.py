@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from cam_align_tool.config.logging_utils import log_event
 from cam_align_tool.config.settings import AppSettings, save_settings
 from cam_align_tool.core.engine import (
+    FrameCountMismatchError,
     execute_plan,
     inspect_and_plan,
     regenerate_scorer_outputs,
@@ -703,13 +704,32 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._refresh_preview()
 
-    def _ensure_plan(self) -> CompensationPlan:
+    def _ensure_plan(self) -> Optional[CompensationPlan]:
+        """Plan the current selection. Returns None if the user declines an over-limit frame-count mismatch."""
         if self._inspection is None:
             raise RuntimeError("Inspect a folder first.")
         secondary = self.secondary_combo.currentText().strip()
         if not secondary:
             raise RuntimeError("Choose a secondary camera first.")
-        plan = inspect_and_plan(self._inspection.root, secondary, int(self.offset_spin.value()))
+        root, offset = self._inspection.root, int(self.offset_spin.value())
+        try:
+            plan = inspect_and_plan(root, secondary, offset)
+        except FrameCountMismatchError as exc:
+            self._log_ui(str(exc))
+            msg = (
+                f"{exc}\n\n"
+                "Continue only if you have checked in the preview that the videos match at this offset. "
+                f"{secondary} will be trimmed or padded at the end to the master length.\n\n"
+                "Continue anyway?"
+            )
+            buttons = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            if QMessageBox.warning(self, "Large frame-count mismatch", msg, buttons,
+                                   QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                self._log_ui("Stopped: the frame-count mismatch was not accepted.")
+                self._set_status("Stopped: large frame-count mismatch.")
+                return None
+            self._log_ui("Frame-count limit bypassed by the user.")
+            plan = inspect_and_plan(root, secondary, offset, allow_large_mismatch=True)
         self._plan = plan
         return plan
 
@@ -718,6 +738,8 @@ class MainWindow(QMainWindow):
         try:
             self._log_ui("Building compensation plan.")
             plan = self._ensure_plan()
+            if plan is None:
+                return
             summary = summarize_plan(plan)
         except Exception as exc:
             self._log_ui(f"Dry run failed: {exc}")
@@ -732,6 +754,8 @@ class MainWindow(QMainWindow):
         try:
             self._log_ui("Building final compensation plan.")
             plan = self._ensure_plan()
+            if plan is None:
+                return
             summary = summarize_plan(plan)
         except Exception as exc:
             self._log_ui(f"Plan failed: {exc}")

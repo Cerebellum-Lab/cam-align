@@ -48,7 +48,11 @@ _SHIFTABLE_FUSED_H5_PATTERNS = [
     "_filtered3d_pixels.h5",
     "_pix3d.h5",
 ]
-_MAX_AUTO_TRIM_FRAMES = 5000  # same range as the UI offset control
+_MAX_AUTO_TRIM_FRAMES = 10000
+
+
+class FrameCountMismatchError(RuntimeError):
+    """The cameras differ by more than _MAX_AUTO_TRIM_FRAMES; the caller may plan again with allow_large_mismatch."""
 
 
 def _regenerate_hand_pellet_for_scorer(*args, **kwargs):
@@ -79,16 +83,15 @@ def _supported_scorer_for_path(inspection: InspectionResult, path: Path):
     return None
 
 
-def _target_frame_count(inspection: InspectionResult, secondary_camera: str) -> int:
+def _target_frame_count(inspection: InspectionResult, secondary_camera: str, allow_large_mismatch: bool = False) -> int:
     master_rows = inspection.camera_files[inspection.master_camera].frame_count
     secondary_rows = inspection.camera_files[secondary_camera].frame_count
     diff = abs(master_rows - secondary_rows)
-    if diff > _MAX_AUTO_TRIM_FRAMES:
-        raise RuntimeError(
+    if diff > _MAX_AUTO_TRIM_FRAMES and not allow_large_mismatch:
+        raise FrameCountMismatchError(
             "Significant acquisition alignment error: "
             f"{inspection.master_camera}={master_rows}, {secondary_camera}={secondary_rows}, "
-            f"diff={diff} frames exceeds allowed limit of {_MAX_AUTO_TRIM_FRAMES}. "
-            "Compensation stops instead of trimming/buffering a mismatch this large."
+            f"diff={diff} frames exceeds the limit of {_MAX_AUTO_TRIM_FRAMES}."
         )
     return master_rows
 
@@ -230,12 +233,13 @@ def _artifact_for_path(path: Path, inspection: InspectionResult, secondary_camer
     return Artifact(path=path, action=ChangeAction.SKIP, reason="unsupported_or_unchanged")
 
 
-def build_plan(inspection: InspectionResult, secondary_camera: str, offset: int) -> CompensationPlan:
+def build_plan(inspection: InspectionResult, secondary_camera: str, offset: int,
+               allow_large_mismatch: bool = False) -> CompensationPlan:
     if secondary_camera == inspection.master_camera:
         raise RuntimeError("Manual offset compensation may only target a secondary camera.")
     if secondary_camera not in inspection.camera_files:
         raise RuntimeError(f"Secondary camera not found in session: {secondary_camera}")
-    target_frame_count = _target_frame_count(inspection, secondary_camera)
+    target_frame_count = _target_frame_count(inspection, secondary_camera, allow_large_mismatch)
 
     rewrites: list[PlannedChange] = []
     invalidations: list[PlannedChange] = []
@@ -622,6 +626,7 @@ def undo_last_transaction(root: Path, progress: Optional[Callable[[str], None]] 
     return _manifest_path(txn_dir)
 
 
-def inspect_and_plan(root: Path, secondary_camera: str, offset: int) -> CompensationPlan:
+def inspect_and_plan(root: Path, secondary_camera: str, offset: int,
+                     allow_large_mismatch: bool = False) -> CompensationPlan:
     inspection = inspect_input_folder(root)
-    return build_plan(inspection, secondary_camera, offset)
+    return build_plan(inspection, secondary_camera, offset, allow_large_mismatch)
