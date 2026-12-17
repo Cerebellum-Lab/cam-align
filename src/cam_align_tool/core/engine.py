@@ -48,7 +48,7 @@ _SHIFTABLE_FUSED_H5_PATTERNS = [
     "_filtered3d_pixels.h5",
     "_pix3d.h5",
 ]
-_MAX_AUTO_TRIM_FRAMES = 100
+_MAX_AUTO_TRIM_FRAMES = 5000  # same range as the UI offset control
 
 
 def _regenerate_hand_pellet_for_scorer(*args, **kwargs):

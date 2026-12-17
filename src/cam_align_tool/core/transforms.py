@@ -5,7 +5,7 @@ import subprocess
 import shutil
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Optional, TypeVar
+from typing import Any, Callable, Iterator, Optional, TypeVar
 
 import numpy as np
 import pandas as pd
@@ -85,9 +85,36 @@ def _ffprobe_stream_metadata(path: Path) -> dict[str, str]:
     return {str(k): str(v) for k, v in stream.items() if v is not None}
 
 
-def _write_video_ffmpeg(dst: Path, shifted: list[np.ndarray], width: int, height: int, fps_expr: str) -> bool:
+def _iter_shifted_frames(src: Path, offset: int, target_count: int) -> Iterator[np.ndarray]:
+    """
+    Yield ``target_count`` frames with out[t] = src[t + offset], repeating the first or last frame outside the source.
+    Holds one frame at a time, because a full session does not fit in memory.
+    """
+    cap = cv2.VideoCapture(str(src))
+    try:
+        frame: Optional[np.ndarray] = None
+        src_idx = -1
+        ended = False
+        for idx in range(target_count):
+            wanted = max(0, idx + int(offset))
+            while src_idx < wanted and not ended:
+                ok, decoded = cap.read()
+                if not ok or decoded is None:
+                    ended = True
+                else:
+                    frame = decoded
+                    src_idx += 1
+            if frame is None:
+                raise RuntimeError(f"No decodable frames found in video: {src}")
+            yield frame
+    finally:
+        cap.release()
+
+
+def _write_video_ffmpeg(dst: Path, shifted: Callable[[], Iterator[np.ndarray]], width: int, height: int,
+                        fps_expr: str) -> bool:
     ffmpeg = _resolve_ffmpeg_path()
-    if ffmpeg is None or len(shifted) == 0:
+    if ffmpeg is None:
         return False
     cmd = [
         ffmpeg,
@@ -120,7 +147,7 @@ def _write_video_ffmpeg(dst: Path, shifted: list[np.ndarray], width: int, height
         return False
     try:
         assert proc.stdin is not None
-        for frame in shifted:
+        for frame in shifted():
             proc.stdin.write(frame.tobytes())
         proc.stdin.close()
         _stdout, stderr = proc.communicate()
@@ -156,6 +183,7 @@ def shift_video_file(src: Path, dst: Path, offset: int, output_frame_count: Opti
         fps = float(cap.get(cv2.CAP_PROP_FPS))
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        source_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         source_meta = _ffprobe_stream_metadata(src)
         fps_expr = source_meta.get("avg_frame_rate", "") or f"{fps:.9f}"
         if fps_expr in {"0/0", "N/A"}:
@@ -164,27 +192,12 @@ def shift_video_file(src: Path, dst: Path, offset: int, output_frame_count: Opti
         if fps_value <= 0:
             raise RuntimeError(f"Unable to determine frame rate for video rewrite: {src}")
 
-        frames: list[np.ndarray] = []
-        while True:
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                break
-            frames.append(frame)
-        if len(frames) == 0:
-            raise RuntimeError(f"No decodable frames found in video: {src}")
-
-        target_count = len(frames) if output_frame_count is None else int(output_frame_count)
+        target_count = source_count if output_frame_count is None else int(output_frame_count)
         if target_count < 0:
             raise RuntimeError(f"Negative output frame count requested for {src}: {target_count}")
 
-        shifted: list[np.ndarray] = []
-        for idx in range(target_count):
-            src_idx = idx + int(offset)
-            if src_idx < 0:
-                src_idx = 0
-            elif src_idx >= len(frames):
-                src_idx = len(frames) - 1
-            shifted.append(frames[src_idx])
+        def shifted() -> Iterator[np.ndarray]:
+            return _iter_shifted_frames(src, offset, target_count)
 
         if dst.suffix.lower() == ".mp4" and _write_video_ffmpeg(dst, shifted, width, height, fps_expr):
             return
@@ -200,7 +213,7 @@ def shift_video_file(src: Path, dst: Path, offset: int, output_frame_count: Opti
         if writer is None:
             raise RuntimeError(f"Unable to create output video: {dst}")
         try:
-            for frame in shifted:
+            for frame in shifted():
                 writer.write(frame)
         finally:
             writer.release()
